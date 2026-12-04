@@ -9,16 +9,23 @@ Workflow:
   3. Validate the timestamps against the data, merge overlaps across chunks, and
      print/save the flagged windows.
   4. Score against ground-truth labels (labels.csv) if available.
+  5. With --out-dir, write a copy of each met file whose qc_rh_mean has a new
+     "Indeterminate" (suspect) bit set over every flagged window. Source files
+     are never modified.
 
 Usage:
     python rh_spike_workflow.py 2016-01-19
     python rh_spike_workflow.py 2016-01-19 --json out.json
+    python rh_spike_workflow.py 2020-10-01 2020-10-02 --out-dir qc_out
+    python rh_spike_workflow.py --start 2020-10-01 --end 2020-10-31 --workers 8
+    python rh_spike_workflow.py --labelled --json eval.json
 
 Environment:
     ARM_ARCHIVE_DIR   archive root, default /data/archive
     ARM_USERNAME / ARM_PASSWORD   only for the ARM Live fallback
-    LLM_BASE_URL   default https://127.0.0.1:8443/v1 (OpenAI-compatible root)
-    LLM_MODEL      default atlas-forerunner-gemma-4-31b
+    LLM_BASE_URL   default https://inference-proxy.stg-int.arm.gov/v1 (OpenAI-compatible root;
+                   via the local SSH tunnel the working port may be :8443)
+    LLM_MODEL      default atlas-gemma-4-31B
     LLM_API_KEY    optional bearer token
     LLM_PINNED_SHA256  trust only the server cert with this SHA-256 fingerprint
     LLM_CA_BUNDLE  optional CA file; loopback hosts skip TLS verification
@@ -56,13 +63,16 @@ Below is 1-minute relative humidity (%) from {datastream} for {start} to {end} U
 one 'timestamp,value' per line.
 
 Find anomalous SPIKES: short-lived (typically 1-5 minutes) excursions that jump
-away from the surrounding trend by far more than normal minute-to-minute
-variability and then return. Ignore slow, smooth trends and sustained shifts.
+away from the surrounding trend and then return. The typical (median)
+minute-to-minute change on this day is {noise:.2f} %RH. Only flag an excursion
+if it deviates from the neighbouring samples by at least {thresh:.1f} %RH
+(about 10x typical); smaller wiggles are normal noise. Ignore slow, smooth
+trends and sustained shifts.
 For each spike give the exact first and last timestamps (copied verbatim from the
 data) of the anomalous samples. If there are none, return an empty list.
 
 Respond with ONLY JSON, no markdown:
-{{"spikes": [{{"start": "YYYY-MM-DD HH:MM:SS", "end": "YYYY-MM-DD HH:MM:SS", "reason": "short"}}]}}
+{{"spikes": [{{"start": "YYYY-MM-DD HH:MM:SS", "end": "YYYY-MM-DD HH:MM:SS", "reason": "<why, e.g. peak value vs neighbours>"}}]}}
 
 DATA:
 {data}
@@ -85,16 +95,20 @@ def download_day(day: date) -> list:
     if not files:
         user, token = os.getenv("ARM_USERNAME"), os.getenv("ARM_PASSWORD")
         if not (user and token):
-            sys.exit(f"No archive file under {ARCHIVE_DIR / DATASTREAM[:3] / DATASTREAM} for {day}, "
-                     "and ARM_USERNAME/ARM_PASSWORD are not set for ARM Live download.")
+            raise RuntimeError(f"No archive file under {ARCHIVE_DIR / DATASTREAM[:3] / DATASTREAM} "
+                               f"for {day}, and ARM_USERNAME/ARM_PASSWORD are not set for ARM Live download.")
         out.mkdir(parents=True, exist_ok=True)
-        files = [Path(f) for f in act.discovery.download_arm_data(
-            user, token, DATASTREAM, f"{day:%Y-%m-%d}", f"{day:%Y-%m-%d}", output=str(out)) or []]
+        try:
+            files = [Path(f) for f in act.discovery.download_arm_data(
+                user, token, DATASTREAM, f"{day:%Y-%m-%d}", f"{day:%Y-%m-%d}",
+                output=str(out)) or []]
+        except Exception as e:
+            raise RuntimeError(f"ARM Live download failed for {day}: {e}")
     return files
 
 
-def pull_day(day: date) -> pd.Series:
-    """Read nsametC1.b1 for ``day`` straight from the archive; return the rh_mean series."""
+def pull_day(day: date) -> tuple:
+    """Read nsametC1.b1 for ``day`` from the archive; return (rh_mean series, source files)."""
     import xarray as xr
 
     files = find_archive_files(day)
@@ -104,7 +118,7 @@ def pull_day(day: date) -> pd.Series:
         print(f"  not in archive ({ARCHIVE_DIR / DATASTREAM[:3] / DATASTREAM}); trying ARM Live")
         files = download_day(day)
     if not files:
-        sys.exit(f"No {DATASTREAM} data available for {day}.")
+        raise RuntimeError(f"No {DATASTREAM} data available for {day}.")
     series = []
     for f in files:  # normally one file per day; tolerate several
         with xr.open_dataset(f) as ds:
@@ -112,7 +126,7 @@ def pull_day(day: date) -> pd.Series:
     s = pd.concat(series).sort_index()
     s = s[~s.index.duplicated()]
     s = s[(s.index >= pd.Timestamp(day)) & (s.index < pd.Timestamp(day) + pd.Timedelta(days=1))]
-    return s.dropna()
+    return s.dropna(), [Path(f) for f in files]
 
 
 # --- 2. LLM detection -------------------------------------------------------
@@ -156,16 +170,29 @@ def ask_llm(prompt: str) -> str:
 
 
 def parse_spikes(text: str) -> list:
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
+    """Parse the first JSON object in the reply (tolerates fences/extra text)."""
+    i = text.find("{")
+    if i < 0:
         raise ValueError(f"no JSON in LLM reply: {text[:200]!r}")
-    return json.loads(m.group(0)).get("spikes", [])
+    obj, _ = json.JSONDecoder().raw_decode(text[i:])
+    return obj.get("spikes", [])
 
 
-def detect_chunk(series: pd.Series) -> list:
+def deviation(series: pd.Series, a, b, context=timedelta(minutes=5)) -> float:
+    """Largest |value - median of surrounding samples| inside [a, b]."""
+    inside = series[a:b]
+    around = pd.concat([series[a - context:a - timedelta(seconds=1)],
+                        series[b + timedelta(seconds=1):b + context]])
+    if inside.empty or around.empty:
+        return 0.0
+    return float((inside - around.median()).abs().max())
+
+
+def detect_chunk(series: pd.Series, noise: float) -> list:
     data = "\n".join(f"{t:{FMT}},{v:.1f}" for t, v in series.items())
     prompt = PROMPT.format(datastream=DATASTREAM, start=f"{series.index[0]:{FMT}}",
-                           end=f"{series.index[-1]:{FMT}}", data=data)
+                           end=f"{series.index[-1]:{FMT}}", data=data,
+                           noise=noise, thresh=max(10 * noise, 3.0))
     spikes = []
     for s in parse_spikes(ask_llm(prompt)):
         try:
@@ -175,28 +202,42 @@ def detect_chunk(series: pd.Series) -> list:
         # Snap to real samples; drop hallucinated times outside the chunk.
         if b < a or a < series.index[0] or b > series.index[-1]:
             continue
+        # The model's arithmetic is unreliable: verify the claimed deviation.
+        if deviation(series, a, b) < max(10 * noise, 3.0):
+            continue
         spikes.append({"start": a, "end": b, "reason": str(s.get("reason", ""))})
     return spikes
 
 
-def detect_day(series: pd.Series) -> list:
+def detect_day(series: pd.Series, workers: int = 4) -> list:
+    """Flag spikes in one day: overlapping chunks are sent to the LLM concurrently."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    noise = float(series.diff().abs().median())  # robust per-day noise scale
     step = timedelta(minutes=CHUNK_MIN - OVERLAP_MIN)
-    t0, found, n_chunks, n_failed = series.index[0], [], 0, 0
+    chunks, t0 = [], series.index[0]
     while t0 <= series.index[-1]:
-        chunk = series[(series.index >= t0) & (series.index < t0 + timedelta(minutes=CHUNK_MIN))]
-        if len(chunk) > 2:
-            n_chunks += 1
-            try:
-                found += detect_chunk(chunk)
-            except Exception as e:  # keep going; report the failed chunk
-                n_failed += 1
-                print(f"  chunk {t0:%H:%M} failed: {e}", file=sys.stderr)
+        c = series[(series.index >= t0) & (series.index < t0 + timedelta(minutes=CHUNK_MIN))]
+        if len(c) > 2:
+            chunks.append(c)
         t0 += step
-    if n_failed:
-        print(f"WARNING: {n_failed}/{n_chunks} chunks failed; results incomplete.", file=sys.stderr)
-    if n_failed == n_chunks:
-        sys.exit("All LLM requests failed; check LLM_BASE_URL / LLM_MODEL.")
-    return merge(found)
+
+    def run(c):
+        try:
+            return detect_chunk(c, noise), None
+        except Exception as e:  # keep going; report the failed chunk
+            return [], f"chunk {c.index[0]:%H:%M} failed: {e}"
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        results = list(ex.map(run, chunks))
+    errors = [e for _, e in results if e]
+    for e in errors:
+        print(f"  {e}", file=sys.stderr)
+    if errors:
+        print(f"WARNING: {len(errors)}/{len(chunks)} chunks failed; results incomplete.", file=sys.stderr)
+    if chunks and len(errors) == len(chunks):
+        raise RuntimeError(f"All LLM requests failed ({errors[0]})")
+    return merge([sp for found, _ in results for sp in found])
 
 
 def merge(spikes: list, gap=timedelta(minutes=1)) -> list:
@@ -228,39 +269,146 @@ def score(pred: list, truth: list, tol=timedelta(minutes=2)) -> dict:
             "missed": sum(not any(hit(p, t) for p in pred) for t in truth)}
 
 
+# --- 5. QC bit output ------------------------------------------------------
+QC_VAR = f"qc_{VARIABLE}"
+QC_DESC = "Relative humidity spike flagged as suspect by LLM anomaly detection ({model})."
+
+
+def next_qc_bit(attrs: dict) -> int:
+    """First unused bit number in the file's qc_bit_N_description global attributes."""
+    used = [int(m.group(1)) for k in attrs if (m := re.fullmatch(r"qc_bit_(\d+)_description", k))]
+    return max(used, default=0) + 1
+
+
+def write_qc_file(src: Path, spikes: list, out_dir: Path) -> tuple:
+    """Copy ``src`` to ``out_dir`` with a new 'suspect' bit set in qc_rh_mean over every
+    flagged window (OR-ed with existing bits). Returns (path, bit, n_samples_flagged).
+    The source file is never modified."""
+    import numpy as np
+    import xarray as xr
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dst = out_dir / src.name
+    if dst.resolve() == src.resolve():
+        raise RuntimeError("output directory must differ from the source directory")
+    with xr.open_dataset(src) as ds:
+        ds = ds.load()
+    if QC_VAR not in ds:
+        raise RuntimeError(f"{src.name} has no {QC_VAR}")
+    bit = next_qc_bit(ds.attrs)
+    mask = np.zeros(ds.sizes["time"], dtype=bool)
+    for sp in spikes:
+        mask |= (ds["time"].values >= np.datetime64(sp["start"])) & \
+                (ds["time"].values <= np.datetime64(sp["end"]))
+    qc = ds[QC_VAR]
+    qc.values = (qc.values.astype("int64") | (mask.astype("int64") << (bit - 1))).astype(qc.dtype)
+    ds.attrs[f"qc_bit_{bit}_description"] = QC_DESC.format(model=LLM_MODEL)
+    ds.attrs[f"qc_bit_{bit}_assessment"] = "Indeterminate"  # ARM's 'suspect'
+    ds.to_netcdf(dst, unlimited_dims=["time"] if "time" in ds.dims else None)
+    return dst, bit, int(mask.sum())
+
+
+# --- 6. single day / batch -------------------------------------------------
+def process_day(day: date, workers: int, out_dir) -> dict:
+    series, files = pull_day(day)
+    spikes = detect_day(series, workers)
+    truth = truth_for_day(day)
+    rec = {"day": str(day), "model": LLM_MODEL,
+           "flagged": [{"start": f"{s['start']:{FMT}}", "end": f"{s['end']:{FMT}}",
+                        "reason": s["reason"],
+                        "max": float(series[s["start"]:s["end"]].max()),
+                        "min": float(series[s["start"]:s["end"]].min())} for s in spikes],
+           "truth": [{"start": f"{a:{FMT}}", "end": f"{b:{FMT}}"} for a, b in truth],
+           "score": score(spikes, truth), "qc_files": []}
+    if out_dir:
+        for f in files:
+            dst, bit, n = write_qc_file(f, spikes, out_dir)
+            rec["qc_files"].append({"path": str(dst), "bit": bit, "samples_flagged": n})
+    return rec
+
+
+def parse_days(args) -> list:
+    days = {datetime.strptime(d, "%Y-%m-%d").date() for d in args.days}
+    for path in args.days_file or []:
+        days |= {datetime.strptime(l.split("#")[0].strip(), "%Y-%m-%d").date()
+                 for l in Path(path).read_text().splitlines() if l.split("#")[0].strip()}
+    if args.start:
+        a = datetime.strptime(args.start, "%Y-%m-%d").date()
+        b = datetime.strptime(args.end or args.start, "%Y-%m-%d").date()
+        days |= {a + timedelta(n) for n in range((b - a).days + 1)}
+    if args.labelled:
+        if not LABELS_CSV.exists():
+            sys.exit(f"labels file not found: {LABELS_CSV}")
+        with open(LABELS_CSV) as f:
+            days |= {pd.Timestamp(r["start_time"]).date() for r in csv.DictReader(f)
+                     if r["datastream"] == DATASTREAM}
+    return sorted(days)
+
+
+def print_day(rec: dict):
+    print(f"\n{rec['day']}: {len(rec['flagged'])} suspect window(s)")
+    for s in rec["flagged"]:
+        print(f"  {s['start']} -> {s['end']}  (max {s['max']:.1f}%, min {s['min']:.1f}%)  {s['reason']}")
+    if rec["truth"]:
+        print("  truth:", ", ".join(f"{t['start']} - {t['end']}" for t in rec["truth"]))
+    print("  score:", rec["score"])
+    for q in rec["qc_files"]:
+        print(f"  wrote {q['path']}  (bit {q['bit']} set on {q['samples_flagged']} samples)")
+
+
+def summarize(recs: list) -> dict:
+    keys = ("true_labels", "flagged", "true_positives", "false_positives", "missed")
+    t = {k: sum(r["score"][k] for r in recs) for k in keys}
+    t["precision"] = t["true_positives"] / t["flagged"] if t["flagged"] else None
+    t["recall"] = (t["true_labels"] - t["missed"]) / t["true_labels"] if t["true_labels"] else None
+    return t
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("day", help="YYYY-MM-DD")
-    ap.add_argument("--json", help="write results to this JSON file")
+    ap.add_argument("days", nargs="*", metavar="YYYY-MM-DD", help="one or more days")
+    ap.add_argument("--start", help="first day of a range (YYYY-MM-DD)")
+    ap.add_argument("--end", help="last day of the range (default: --start)")
+    ap.add_argument("--days-file", action="append", help="file with one YYYY-MM-DD per line")
+    ap.add_argument("--labelled", action="store_true",
+                    help=f"add every day that has a {DATASTREAM} window in labels.csv")
+    ap.add_argument("--workers", type=int, default=4, help="concurrent LLM requests per day")
+    ap.add_argument("--out-dir", help="write copies of the met files with the new RH QC bit here")
+    ap.add_argument("--json", help="write all results to this JSON file")
     args = ap.parse_args()
-    day = datetime.strptime(args.day, "%Y-%m-%d").date()
+    days = parse_days(args)
+    if not days:
+        ap.error("no days given (use positional days, --start/--end, --days-file or --labelled)")
+    out_dir = Path(args.out_dir) if args.out_dir else None
 
-    print(f"Pulling {DATASTREAM} for {day} ...")
-    series = pull_day(day)
-    print(f"  {len(series)} samples of {VARIABLE}; querying {LLM_MODEL} at {LLM_BASE_URL}")
-    spikes = detect_day(series)
+    print(f"{DATASTREAM} {VARIABLE}: {len(days)} day(s), model {LLM_MODEL} at {LLM_BASE_URL}")
+    recs, failed = [], []
+    for i, day in enumerate(days, 1):
+        print(f"[{i}/{len(days)}] {day} ...", flush=True)
+        try:
+            rec = process_day(day, args.workers, out_dir)
+        except Exception as e:  # one bad day must not stop the batch
+            print(f"  FAILED: {e}", file=sys.stderr)
+            failed.append({"day": str(day), "error": str(e)})
+            continue
+        recs.append(rec)
+        print_day(rec)
 
-    print(f"\nFlagged RH spike windows for {day}:")
-    for s in spikes:
-        peak = series[s["start"]:s["end"]]
-        print(f"  {s['start']:{FMT}} -> {s['end']:{FMT}}  "
-              f"(max {peak.max():.1f}%, min {peak.min():.1f}%)  {s['reason']}")
-    if not spikes:
-        print("  none")
-
-    truth = truth_for_day(day)
-    result = score(spikes, truth)
-    print("\nGround truth windows:", [f"{a:{FMT}} - {b:{FMT}}" for a, b in truth] or "none")
-    print("Score:", result)
-
+    summary = summarize(recs) if recs else {}
+    if len(days) > 1 or failed:
+        print(f"\n=== Summary: {len(recs)} ok, {len(failed)} failed ===")
+        print(summary)
+        for f in failed:
+            print(f"  failed {f['day']}: {f['error']}")
+        if any(r["score"]["true_labels"] == 0 for r in recs):
+            print("  note: days without labels count every flag as a false positive; "
+                  "labels.csv may not be exhaustive.")
     if args.json:
-        Path(args.json).write_text(json.dumps({
-            "datastream": DATASTREAM, "variable": VARIABLE, "day": str(day),
-            "model": LLM_MODEL,
-            "flagged": [{"start": f"{s['start']:{FMT}}", "end": f"{s['end']:{FMT}}",
-                         "reason": s["reason"]} for s in spikes],
-            "truth": [{"start": f"{a:{FMT}}", "end": f"{b:{FMT}}"} for a, b in truth],
-            "score": result}, indent=2))
+        Path(args.json).write_text(json.dumps(
+            {"datastream": DATASTREAM, "variable": VARIABLE, "model": LLM_MODEL,
+             "days": recs, "failed": failed, "summary": summary}, indent=2))
+    if failed and not recs:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
