@@ -19,6 +19,7 @@ Usage:
     python rh_spike_workflow.py 2020-10-01 2020-10-02 --out-dir qc_out
     python rh_spike_workflow.py --start 2020-10-01 --end 2020-10-31 --workers 8
     python rh_spike_workflow.py --labelled --json eval.json
+    python rh_spike_workflow.py --label-range --json full_eval.json  # whole label span
 
 Environment:
     ARM_ARCHIVE_DIR   archive root, default /data/archive
@@ -261,6 +262,17 @@ def truth_for_day(day: date) -> list:
     return [(a, b) for a, b in w if a.date() == day]
 
 
+def label_range():
+    """(first, last) day covered by labels.csv for this datastream, or None.
+    Inside this span, a day with no label means 'no spikes'; outside it is unknown."""
+    if not LABELS_CSV.exists():
+        return None
+    with open(LABELS_CSV) as f:
+        d = [pd.Timestamp(r["start_time"]).date() for r in csv.DictReader(f)
+             if r["datastream"] == DATASTREAM]
+    return (min(d), max(d)) if d else None
+
+
 def score(pred: list, truth: list, tol=timedelta(minutes=2)) -> dict:
     hit = lambda p, t: p["start"] <= t[1] + tol and p["end"] >= t[0] - tol
     tp = sum(any(hit(p, t) for t in truth) for p in pred)
@@ -313,13 +325,15 @@ def process_day(day: date, workers: int, out_dir) -> dict:
     series, files = pull_day(day)
     spikes = detect_day(series, workers)
     truth = truth_for_day(day)
-    rec = {"day": str(day), "model": LLM_MODEL,
+    rng = label_range()
+    scored = bool(rng and rng[0] <= day <= rng[1])  # unlabeled in-range day => truth is "none"
+    rec = {"day": str(day), "model": LLM_MODEL, "scored": scored,
            "flagged": [{"start": f"{s['start']:{FMT}}", "end": f"{s['end']:{FMT}}",
                         "reason": s["reason"],
                         "max": float(series[s["start"]:s["end"]].max()),
                         "min": float(series[s["start"]:s["end"]].min())} for s in spikes],
            "truth": [{"start": f"{a:{FMT}}", "end": f"{b:{FMT}}"} for a, b in truth],
-           "score": score(spikes, truth), "qc_files": []}
+           "score": score(spikes, truth) if scored else None, "qc_files": []}
     if out_dir:
         for f in files:
             dst, bit, n = write_qc_file(f, spikes, out_dir)
@@ -336,6 +350,11 @@ def parse_days(args) -> list:
         a = datetime.strptime(args.start, "%Y-%m-%d").date()
         b = datetime.strptime(args.end or args.start, "%Y-%m-%d").date()
         days |= {a + timedelta(n) for n in range((b - a).days + 1)}
+    if args.label_range:
+        rng = label_range()
+        if not rng:
+            sys.exit(f"no {DATASTREAM} labels found in {LABELS_CSV}")
+        days |= {rng[0] + timedelta(n) for n in range((rng[1] - rng[0]).days + 1)}
     if args.labelled:
         if not LABELS_CSV.exists():
             sys.exit(f"labels file not found: {LABELS_CSV}")
@@ -349,18 +368,31 @@ def print_day(rec: dict):
     print(f"\n{rec['day']}: {len(rec['flagged'])} suspect window(s)")
     for s in rec["flagged"]:
         print(f"  {s['start']} -> {s['end']}  (max {s['max']:.1f}%, min {s['min']:.1f}%)  {s['reason']}")
-    if rec["truth"]:
-        print("  truth:", ", ".join(f"{t['start']} - {t['end']}" for t in rec["truth"]))
-    print("  score:", rec["score"])
+    if rec["scored"]:
+        print("  truth:", ", ".join(f"{t['start']} - {t['end']}" for t in rec["truth"]) or "no spikes")
+        print("  score:", rec["score"])
+    else:
+        print("  (outside the labels.csv date range: no ground truth, not scored)")
     for q in rec["qc_files"]:
         print(f"  wrote {q['path']}  (bit {q['bit']} set on {q['samples_flagged']} samples)")
 
 
 def summarize(recs: list) -> dict:
+    """Window-level and day-level metrics over scored days. Unlabeled days inside the
+    labels.csv date range count as 'no spikes' (so flags there are false positives)."""
+    sc = [r for r in recs if r["scored"]]
     keys = ("true_labels", "flagged", "true_positives", "false_positives", "missed")
-    t = {k: sum(r["score"][k] for r in recs) for k in keys}
+    t = {k: sum(r["score"][k] for r in sc) for k in keys}
     t["precision"] = t["true_positives"] / t["flagged"] if t["flagged"] else None
     t["recall"] = (t["true_labels"] - t["missed"]) / t["true_labels"] if t["true_labels"] else None
+    spike_days = [r for r in sc if r["truth"]]
+    clean_days = [r for r in sc if not r["truth"]]
+    t["days_scored"], t["days_unscored"] = len(sc), len(recs) - len(sc)
+    t["clean_days"] = len(clean_days)
+    t["clean_days_correct"] = sum(not r["flagged"] for r in clean_days)  # true negatives
+    t["clean_days_with_false_flags"] = len(clean_days) - t["clean_days_correct"]
+    t["spike_days_detected"] = sum(r["score"]["true_positives"] > 0 for r in spike_days)
+    t["spike_days"] = len(spike_days)
     return t
 
 
@@ -372,6 +404,8 @@ def main():
     ap.add_argument("--days-file", action="append", help="file with one YYYY-MM-DD per line")
     ap.add_argument("--labelled", action="store_true",
                     help=f"add every day that has a {DATASTREAM} window in labels.csv")
+    ap.add_argument("--label-range", action="store_true",
+                    help="every day from the first to last label (unlabeled days = no spikes)")
     ap.add_argument("--workers", type=int, default=4, help="concurrent LLM requests per day")
     ap.add_argument("--out-dir", help="write copies of the met files with the new RH QC bit here")
     ap.add_argument("--json", help="write all results to this JSON file")
@@ -400,9 +434,6 @@ def main():
         print(summary)
         for f in failed:
             print(f"  failed {f['day']}: {f['error']}")
-        if any(r["score"]["true_labels"] == 0 for r in recs):
-            print("  note: days without labels count every flag as a false positive; "
-                  "labels.csv may not be exhaustive.")
     if args.json:
         Path(args.json).write_text(json.dumps(
             {"datastream": DATASTREAM, "variable": VARIABLE, "model": LLM_MODEL,
