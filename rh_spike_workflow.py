@@ -2,7 +2,8 @@
 """LLM-based relative-humidity spike detection for ARM ``nsametC1.b1``.
 
 Workflow:
-  1. Pull the day's datastream file from ARM Live (via ``act``; cached on disk).
+  1. Read the day's datastream file from /data/archive/<site>/<datastream>/
+     (ARM Live download via ``act`` is only a fallback if it's not there).
   2. Split the day's ``rh_mean`` series into overlapping chunks and ask the LLM
      to flag anomalous spikes, each with an exact start/end timestamp.
   3. Validate the timestamps against the data, merge overlaps across chunks, and
@@ -14,7 +15,8 @@ Usage:
     python rh_spike_workflow.py 2016-01-19 --json out.json
 
 Environment:
-    ARM_USERNAME / ARM_PASSWORD   ARM Live credentials (password = API token)
+    ARM_ARCHIVE_DIR   archive root, default /data/archive
+    ARM_USERNAME / ARM_PASSWORD   only for the ARM Live fallback
     LLM_BASE_URL   default https://127.0.0.1:8443/v1 (OpenAI-compatible root)
     LLM_MODEL      default atlas-forerunner-gemma-4-31b
     LLM_API_KEY    optional bearer token
@@ -38,6 +40,7 @@ import requests
 
 DATASTREAM = "nsametC1.b1"
 VARIABLE = "rh_mean"
+ARCHIVE_DIR = Path(os.getenv("ARM_ARCHIVE_DIR", "/data/archive"))  # <root>/<site>/<datastream>/
 CACHE_DIR = Path(os.getenv("ARM_DATA_DIR", ".nepho_cache/arm_data"))
 LABELS_CSV = Path(os.getenv(
     "DQ_LABELS_CSV",
@@ -67,42 +70,52 @@ DATA:
 
 
 # --- 1. data pull -----------------------------------------------------------
-def pull_day(day: date) -> pd.Series:
-    """Download (or reuse cached) nsametC1.b1 for ``day``; return rh_mean series."""
+def find_archive_files(day: date) -> list:
+    """Files for ``day`` in <ARCHIVE_DIR>/<site>/<datastream>/ (site = first 3 letters)."""
+    d = ARCHIVE_DIR / DATASTREAM[:3] / DATASTREAM
+    return sorted(p for ext in ("cdf", "nc") for p in d.glob(f"{DATASTREAM}.{day:%Y%m%d}.*.{ext}"))
+
+
+def download_day(day: date) -> list:
+    """Fallback: download from ARM Live into the local cache (or reuse the cache)."""
     import act
-    import xarray as xr
 
     out = CACHE_DIR / DATASTREAM
-    files = sorted(out.glob(f"{DATASTREAM}.{day:%Y%m%d}.*.cdf")) + sorted(
-        out.glob(f"{DATASTREAM}.{day:%Y%m%d}.*.nc"))
+    files = sorted(p for ext in ("cdf", "nc") for p in out.glob(f"{DATASTREAM}.{day:%Y%m%d}.*.{ext}"))
     if not files:
         user, token = os.getenv("ARM_USERNAME"), os.getenv("ARM_PASSWORD")
         if not (user and token):
-            sys.exit("Set ARM_USERNAME and ARM_PASSWORD to download ARM data.")
+            sys.exit(f"No archive file under {ARCHIVE_DIR / DATASTREAM[:3] / DATASTREAM} for {day}, "
+                     "and ARM_USERNAME/ARM_PASSWORD are not set for ARM Live download.")
         out.mkdir(parents=True, exist_ok=True)
-        files = act.discovery.download_arm_data(
-            user, token, DATASTREAM, f"{day:%Y-%m-%d}", f"{day:%Y-%m-%d}",
-            output=str(out))
-        files = [Path(f) for f in files or []]
+        files = [Path(f) for f in act.discovery.download_arm_data(
+            user, token, DATASTREAM, f"{day:%Y-%m-%d}", f"{day:%Y-%m-%d}", output=str(out)) or []]
+    return files
+
+
+def pull_day(day: date) -> pd.Series:
+    """Read nsametC1.b1 for ``day`` straight from the archive; return the rh_mean series."""
+    import xarray as xr
+
+    files = find_archive_files(day)
+    if files:
+        print(f"  reading {files[0]}")
+    else:
+        print(f"  not in archive ({ARCHIVE_DIR / DATASTREAM[:3] / DATASTREAM}); trying ARM Live")
+        files = download_day(day)
     if not files:
         sys.exit(f"No {DATASTREAM} data available for {day}.")
-    with xr.open_dataset(files[0]) as ds:
-        s = ds[VARIABLE].to_series()
+    series = []
+    for f in files:  # normally one file per day; tolerate several
+        with xr.open_dataset(f) as ds:
+            series.append(ds[VARIABLE].to_series())
+    s = pd.concat(series).sort_index()
+    s = s[~s.index.duplicated()]
     s = s[(s.index >= pd.Timestamp(day)) & (s.index < pd.Timestamp(day) + pd.Timedelta(days=1))]
     return s.dropna()
 
 
 # --- 2. LLM detection -------------------------------------------------------
-def _session_kwargs():
-    host = urlparse(LLM_BASE_URL).hostname
-    ca = os.getenv("LLM_CA_BUNDLE")
-    verify = ca if ca else host not in ("127.0.0.1", "localhost", "::1")
-    headers = {"Content-Type": "application/json"}
-    if os.getenv("LLM_API_KEY"):
-        headers["Authorization"] = f"Bearer {os.environ['LLM_API_KEY']}"
-    return verify, headers
-
-
 def _session() -> requests.Session:
     """HTTP session. If LLM_PINNED_SHA256 is set, trust ONLY the server cert with
     that SHA-256 fingerprint (no CA/hostname check) - for proxies serving a
