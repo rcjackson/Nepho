@@ -44,10 +44,10 @@ ARCHIVE_DIR = Path(os.getenv("ARM_ARCHIVE_DIR", "/data/archive"))  # <root>/<sit
 CACHE_DIR = Path(os.getenv("ARM_DATA_DIR", ".nepho_cache/arm_data"))
 LABELS_CSV = Path(os.getenv(
     "DQ_LABELS_CSV",
-    "/Users/rjackson/dqoml/dqoml/dqoml_driver/configuration/labels.csv",
+    "labels.csv",
 ))
-LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://127.0.0.1:8443/v1").rstrip("/")
-LLM_MODEL = os.getenv("LLM_MODEL", "atlas-forerunner-gemma-4-31b")
+LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://inference-proxy.stg-int.arm.gov/v1").rstrip("/")
+LLM_MODEL = os.getenv("LLM_MODEL", "atlas-gemma-4-31B")
 CHUNK_MIN, OVERLAP_MIN = 120, 20
 FMT = "%Y-%m-%d %H:%M:%S"
 
