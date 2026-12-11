@@ -20,6 +20,7 @@ Usage:
     python rh_spike_workflow.py --start 2020-10-01 --end 2020-10-31 --workers 8
     python rh_spike_workflow.py --labelled --json eval.json
     python rh_spike_workflow.py --label-range --json full_eval.json  # whole label span
+    python rh_spike_workflow.py --label-range --json-dir daily_eval  # one file per day
 
 Environment:
     ARM_ARCHIVE_DIR   archive root, default /data/archive
@@ -396,6 +397,21 @@ def summarize(recs: list) -> dict:
     return t
 
 
+def json_payload(recs: list, failed: list) -> dict:
+    """Build the JSON output shared by aggregate and per-day files."""
+    return {"datastream": DATASTREAM, "variable": VARIABLE, "model": LLM_MODEL,
+            "days": recs, "failed": failed,
+            "summary": summarize(recs) if recs else {}}
+
+
+def write_day_json(out_dir: Path, day: date, rec=None, error=None):
+    """Write one day's result using the same top-level structure as --json."""
+    recs = [rec] if rec else []
+    failed = [{"day": str(day), "error": error}] if error else []
+    path = out_dir / f"{day:%Y-%m-%d}.json"
+    path.write_text(json.dumps(json_payload(recs, failed), indent=2))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("days", nargs="*", metavar="YYYY-MM-DD", help="one or more days")
@@ -409,11 +425,15 @@ def main():
     ap.add_argument("--workers", type=int, default=4, help="concurrent LLM requests per day")
     ap.add_argument("--out-dir", help="write copies of the met files with the new RH QC bit here")
     ap.add_argument("--json", help="write all results to this JSON file")
+    ap.add_argument("--json-dir", help="write a separate YYYY-MM-DD.json result for each day to this directory")
     args = ap.parse_args()
     days = parse_days(args)
     if not days:
         ap.error("no days given (use positional days, --start/--end, --days-file or --labelled)")
     out_dir = Path(args.out_dir) if args.out_dir else None
+    json_dir = Path(args.json_dir) if args.json_dir else None
+    if json_dir:
+        json_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"{DATASTREAM} {VARIABLE}: {len(days)} day(s), model {LLM_MODEL} at {LLM_BASE_URL}")
     recs, failed = [], []
@@ -424,9 +444,13 @@ def main():
         except Exception as e:  # one bad day must not stop the batch
             print(f"  FAILED: {e}", file=sys.stderr)
             failed.append({"day": str(day), "error": str(e)})
+            if json_dir:
+                write_day_json(json_dir, day, error=str(e))
             continue
         recs.append(rec)
         print_day(rec)
+        if json_dir:
+            write_day_json(json_dir, day, rec=rec)
 
     summary = summarize(recs) if recs else {}
     if len(days) > 1 or failed:
@@ -435,9 +459,7 @@ def main():
         for f in failed:
             print(f"  failed {f['day']}: {f['error']}")
     if args.json:
-        Path(args.json).write_text(json.dumps(
-            {"datastream": DATASTREAM, "variable": VARIABLE, "model": LLM_MODEL,
-             "days": recs, "failed": failed, "summary": summary}, indent=2))
+        Path(args.json).write_text(json.dumps(json_payload(recs, failed), indent=2))
     if failed and not recs:
         sys.exit(1)
 
