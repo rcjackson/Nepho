@@ -8,6 +8,9 @@ Workflow:
      to flag anomalous spikes, each with an exact start/end timestamp.
   3. Validate the timestamps against the data, merge overlaps across chunks, and
      print/save the flagged windows.
+     With --context / --context-vars, other variables from the same datastream
+     (temperature, dew point, wind, ...) are shown to the LLM next to RH, and each
+     flagged window is annotated with how strongly those variables moved too.
   4. Score against ground-truth labels (labels.csv) if available.
   5. With --out-dir, write a copy of each met file whose qc_rh_mean has a new
      "Indeterminate" (suspect) bit set over every flagged window. Source files
@@ -21,6 +24,9 @@ Usage:
     python rh_spike_workflow.py --labelled --json eval.json
     python rh_spike_workflow.py --label-range --json full_eval.json  # whole label span
     python rh_spike_workflow.py --label-range --json-dir daily_eval  # one file per day
+    python rh_spike_workflow.py 2020-10-01 --context     # also show the LLM dew point, specific humidity, wind speed
+    python rh_spike_workflow.py 2020-10-01 --context-vars dew_point_mean,specific_humidity,temp_mean
+    python rh_spike_workflow.py --label-range --context --json ctx_eval.json  # compare with full_eval.json
 
 Environment:
     ARM_ARCHIVE_DIR   archive root, default /data/archive
@@ -58,11 +64,25 @@ LABELS_CSV = Path(os.getenv(
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "https://inference-proxy.stg-int.arm.gov/v1").rstrip("/")
 LLM_MODEL = os.getenv("LLM_MODEL", "atlas-gemma-4-31B")
 CHUNK_MIN, OVERLAP_MIN = 120, 20
+# Other nsametC1.b1 variables shown to the LLM with --context. Variables missing from a
+# file are skipped. dew_point_mean and specific_humidity are derived from the same T/RH
+# probe as rh_mean, so they test whether an RH change is physically consistent (e.g. a
+# real moisture change moves them too); wind speed is an independent sensor.
+DEFAULT_CONTEXT_VARS = ["dew_point_mean", "specific_humidity", "wspd_arith_mean"]
+
+
+def specific_humidity(vapor_pressure_kpa, pressure_kpa):
+    """Specific humidity (g/kg) from vapor pressure and total pressure (both kPa)."""
+    return 1000 * 0.622 * vapor_pressure_kpa / (pressure_kpa - 0.378 * vapor_pressure_kpa)
+
+
+# Derived context variables: name -> (source variables in the file, function of them).
+DERIVED_VARS = {"specific_humidity": (("vapor_pressure_mean", "atmos_pressure"), specific_humidity)}
 FMT = "%Y-%m-%d %H:%M:%S"
 
 PROMPT = """You are a data quality analyst for ARM surface meteorology data.
 Below is 1-minute relative humidity (%) from {datastream} for {start} to {end} UTC,
-one 'timestamp,value' per line.
+one '{header}' row per line.
 
 Find anomalous SPIKES: short-lived (typically 1-5 minutes) excursions that jump
 away from the surrounding trend and then return. The typical (median)
@@ -70,7 +90,7 @@ minute-to-minute change on this day is {noise:.2f} %RH. Only flag an excursion
 if it deviates from the neighbouring samples by at least {thresh:.1f} %RH
 (about 10x typical); smaller wiggles are normal noise. Ignore slow, smooth
 trends and sustained shifts.
-For each spike give the exact first and last timestamps (copied verbatim from the
+{context_note}For each spike give the exact first and last timestamps (copied verbatim from the
 data) of the anomalous samples. If there are none, return an empty list.
 
 Respond with ONLY JSON, no markdown:
@@ -78,6 +98,14 @@ Respond with ONLY JSON, no markdown:
 
 DATA:
 {data}
+"""
+
+
+CONTEXT_NOTE = """The other columns ({cols}) are simultaneous measurements from the same
+station, given only as context for judging whether an RH excursion is real weather or an
+instrument artefact. Dew point and specific humidity are derived from the same probe as RH
+(a real moisture change shows up in them too); wind speed is an independent sensor. Still
+flag only excursions in RH.
 """
 
 
@@ -109,8 +137,10 @@ def download_day(day: date) -> list:
     return files
 
 
-def pull_day(day: date) -> tuple:
-    """Read nsametC1.b1 for ``day`` from the archive; return (rh_mean series, source files)."""
+def pull_day(day: date, context_vars=()) -> tuple:
+    """Read nsametC1.b1 for ``day`` from the archive; return (DataFrame, source files).
+    The frame has ``rh_mean`` first, then whichever ``context_vars`` exist in the file;
+    rows with no ``rh_mean`` are dropped."""
     import xarray as xr
 
     files = find_archive_files(day)
@@ -121,14 +151,31 @@ def pull_day(day: date) -> tuple:
         files = download_day(day)
     if not files:
         raise RuntimeError(f"No {DATASTREAM} data available for {day}.")
-    series = []
+    frames = []
     for f in files:  # normally one file per day; tolerate several
         with xr.open_dataset(f) as ds:
-            series.append(ds[VARIABLE].to_series())
-    s = pd.concat(series).sort_index()
-    s = s[~s.index.duplicated()]
-    s = s[(s.index >= pd.Timestamp(day)) & (s.index < pd.Timestamp(day) + pd.Timedelta(days=1))]
-    return s.dropna(), [Path(f) for f in files]
+            data, missing = {VARIABLE: ds[VARIABLE].to_series()}, []
+            same_dims = lambda v: v in ds and ds[v].dims == ds[VARIABLE].dims
+            for v in context_vars:
+                if v == VARIABLE:
+                    continue
+                if v in DERIVED_VARS and not same_dims(v):
+                    srcs, fn = DERIVED_VARS[v]
+                    if all(same_dims(x) for x in srcs):
+                        data[v] = fn(*(ds[x].to_series() for x in srcs))
+                        continue
+                if same_dims(v):
+                    data[v] = ds[v].to_series()
+                else:
+                    missing.append(v)
+            if missing:
+                print(f"  context variable(s) not in {Path(f).name}: {', '.join(missing)}",
+                      file=sys.stderr)
+            frames.append(pd.DataFrame(data))
+    df = pd.concat(frames).sort_index()
+    df = df[~df.index.duplicated()]
+    df = df[(df.index >= pd.Timestamp(day)) & (df.index < pd.Timestamp(day) + pd.Timedelta(days=1))]
+    return df.dropna(subset=[VARIABLE]), [Path(f) for f in files]
 
 
 # --- 2. LLM detection -------------------------------------------------------
@@ -190,10 +237,27 @@ def deviation(series: pd.Series, a, b, context=timedelta(minutes=5)) -> float:
     return float((inside - around.median()).abs().max())
 
 
-def detect_chunk(series: pd.Series, noise: float) -> list:
-    data = "\n".join(f"{t:{FMT}},{v:.1f}" for t, v in series.items())
+def format_chunk(chunk: pd.DataFrame) -> tuple:
+    """Return (header, data lines) for a chunk: time, RH, then any context columns."""
+    cols = list(chunk.columns)
+    header = ",".join(["timestamp"] + cols)
+    lines = []
+    for t, row in chunk.iterrows():
+        vals = [f"{row[VARIABLE]:.1f}"] + ["" if pd.isna(row[c]) else f"{row[c]:.2f}" for c in cols[1:]]
+        lines.append(",".join([f"{t:{FMT}}"] + vals))
+    return header, "\n".join(lines)
+
+
+def detect_chunk(chunk, noise: float) -> list:
+    """``chunk`` is a DataFrame (rh_mean first, optional context columns) or an rh Series."""
+    if isinstance(chunk, pd.Series):
+        chunk = chunk.to_frame(VARIABLE)
+    series = chunk[VARIABLE]
+    header, data = format_chunk(chunk)
+    ctx = list(chunk.columns[1:])
     prompt = PROMPT.format(datastream=DATASTREAM, start=f"{series.index[0]:{FMT}}",
-                           end=f"{series.index[-1]:{FMT}}", data=data,
+                           end=f"{series.index[-1]:{FMT}}", data=data, header=header,
+                           context_note=CONTEXT_NOTE.format(cols=", ".join(ctx)) if ctx else "",
                            noise=noise, thresh=max(10 * noise, 3.0))
     spikes = []
     for s in parse_spikes(ask_llm(prompt)):
@@ -211,15 +275,19 @@ def detect_chunk(series: pd.Series, noise: float) -> list:
     return spikes
 
 
-def detect_day(series: pd.Series, workers: int = 4) -> list:
-    """Flag spikes in one day: overlapping chunks are sent to the LLM concurrently."""
+def detect_day(data, workers: int = 4) -> list:
+    """Flag spikes in one day: overlapping chunks are sent to the LLM concurrently.
+    ``data`` is a DataFrame (rh_mean + optional context columns) or an rh Series."""
     from concurrent.futures import ThreadPoolExecutor
 
+    if isinstance(data, pd.Series):
+        data = data.to_frame(VARIABLE)
+    series = data[VARIABLE]
     noise = float(series.diff().abs().median())  # robust per-day noise scale
     step = timedelta(minutes=CHUNK_MIN - OVERLAP_MIN)
     chunks, t0 = [], series.index[0]
     while t0 <= series.index[-1]:
-        c = series[(series.index >= t0) & (series.index < t0 + timedelta(minutes=CHUNK_MIN))]
+        c = data[(data.index >= t0) & (data.index < t0 + timedelta(minutes=CHUNK_MIN))]
         if len(c) > 2:
             chunks.append(c)
         t0 += step
@@ -250,6 +318,23 @@ def merge(spikes: list, gap=timedelta(minutes=1)) -> list:
             out[-1]["reason"] = out[-1]["reason"] or s["reason"]
         else:
             out.append(dict(s))
+    return out
+
+
+def context_stats(data: pd.DataFrame, spike: dict) -> dict:
+    """How far each context variable moved inside a flagged window, as a multiple of its
+    own typical minute-to-minute change that day (same 'deviation from surrounding
+    median' measure used to validate the RH spike). ~1 means nothing unusual; a large
+    value means that variable jumped too, so the RH change may be real weather."""
+    out = {}
+    for v in data.columns[1:]:
+        x = data[v].dropna()
+        if x.empty:
+            continue
+        noise = float(x.diff().abs().median())
+        if not noise > 0:  # zero-inflated (e.g. precip rate): fall back to the std
+            noise = float(x.std())
+        out[v] = round(deviation(x, spike["start"], spike["end"]) / noise, 1) if noise > 0 else 0.0
     return out
 
 
@@ -322,9 +407,11 @@ def write_qc_file(src: Path, spikes: list, out_dir: Path) -> tuple:
 
 
 # --- 6. single day / batch -------------------------------------------------
-def process_day(day: date, workers: int, out_dir) -> dict:
-    series, files = pull_day(day)
-    spikes = detect_day(series, workers)
+def process_day(day: date, workers: int, out_dir, context_vars=()) -> dict:
+    data, files = pull_day(day, context_vars)
+    series = data[VARIABLE]
+    spikes = detect_day(data, workers)
+    ctx = [context_stats(data, sp) for sp in spikes] if len(data.columns) > 1 else [{} for _ in spikes]
     truth = truth_for_day(day)
     rng = label_range()
     scored = bool(rng and rng[0] <= day <= rng[1])  # unlabeled in-range day => truth is "none"
@@ -332,7 +419,9 @@ def process_day(day: date, workers: int, out_dir) -> dict:
            "flagged": [{"start": f"{s['start']:{FMT}}", "end": f"{s['end']:{FMT}}",
                         "reason": s["reason"],
                         "max": float(series[s["start"]:s["end"]].max()),
-                        "min": float(series[s["start"]:s["end"]].min())} for s in spikes],
+                        "min": float(series[s["start"]:s["end"]].min()),
+                        **({"context": c} if c else {})} for s, c in zip(spikes, ctx)],
+           "context_vars": list(data.columns[1:]),
            "truth": [{"start": f"{a:{FMT}}", "end": f"{b:{FMT}}"} for a, b in truth],
            "score": score(spikes, truth) if scored else None, "qc_files": []}
     if out_dir:
@@ -369,6 +458,8 @@ def print_day(rec: dict):
     print(f"\n{rec['day']}: {len(rec['flagged'])} suspect window(s)")
     for s in rec["flagged"]:
         print(f"  {s['start']} -> {s['end']}  (max {s['max']:.1f}%, min {s['min']:.1f}%)  {s['reason']}")
+        if s.get("context"):
+            print("    context (x typical change): " + ", ".join(f"{v}={x}" for v, x in s["context"].items()))
     if rec["scored"]:
         print("  truth:", ", ".join(f"{t['start']} - {t['end']}" for t in rec["truth"]) or "no spikes")
         print("  score:", rec["score"])
@@ -400,6 +491,7 @@ def summarize(recs: list) -> dict:
 def json_payload(recs: list, failed: list) -> dict:
     """Build the JSON output shared by aggregate and per-day files."""
     return {"datastream": DATASTREAM, "variable": VARIABLE, "model": LLM_MODEL,
+            "context_vars": sorted({v for r in recs for v in r.get("context_vars", [])}),
             "days": recs, "failed": failed,
             "summary": summarize(recs) if recs else {}}
 
@@ -423,6 +515,10 @@ def main():
     ap.add_argument("--label-range", action="store_true",
                     help="every day from the first to last label (unlabeled days = no spikes)")
     ap.add_argument("--workers", type=int, default=4, help="concurrent LLM requests per day")
+    ap.add_argument("--context", action="store_true",
+                    help="show the LLM other met variables too (" + ", ".join(DEFAULT_CONTEXT_VARS) + ")")
+    ap.add_argument("--context-vars", metavar="VAR[,VAR...]",
+                    help="comma-separated nsametC1.b1 variables to show the LLM (implies --context)")
     ap.add_argument("--out-dir", help="write copies of the met files with the new RH QC bit here")
     ap.add_argument("--json", help="write all results to this JSON file")
     ap.add_argument("--json-dir", help="write a separate YYYY-MM-DD.json result for each day to this directory")
@@ -430,17 +526,24 @@ def main():
     days = parse_days(args)
     if not days:
         ap.error("no days given (use positional days, --start/--end, --days-file or --labelled)")
+    context_vars = []
+    if args.context_vars:
+        context_vars = [v.strip() for v in args.context_vars.split(",") if v.strip()]
+    elif args.context:
+        context_vars = list(DEFAULT_CONTEXT_VARS)
     out_dir = Path(args.out_dir) if args.out_dir else None
     json_dir = Path(args.json_dir) if args.json_dir else None
     if json_dir:
         json_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"{DATASTREAM} {VARIABLE}: {len(days)} day(s), model {LLM_MODEL} at {LLM_BASE_URL}")
+    if context_vars:
+        print(f"context variables: {', '.join(context_vars)}")
     recs, failed = [], []
     for i, day in enumerate(days, 1):
         print(f"[{i}/{len(days)}] {day} ...", flush=True)
         try:
-            rec = process_day(day, args.workers, out_dir)
+            rec = process_day(day, args.workers, out_dir, context_vars)
         except Exception as e:  # one bad day must not stop the batch
             print(f"  FAILED: {e}", file=sys.stderr)
             failed.append({"day": str(day), "error": str(e)})
